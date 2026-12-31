@@ -1,5 +1,5 @@
 import sharp from 'sharp';
-import { renderSVG } from 'uqr';
+import { encode as encodeQr, renderSVG } from 'uqr';
 import type { Job } from './jobs.js';
 
 const INPUT = { limitInputPixels: 100_000_000 };
@@ -33,7 +33,10 @@ export const convert: Job<{
   if (format === 'jpeg') base = base.flatten({ background: '#fff' });
   if (options.keep_metadata) base = base.keepExif().keepIccProfile();
   const encode = (quality: number) => base.clone().toFormat(format, format === 'png' ? {} : { quality })
-    .toBuffer({ resolveWithObject: true }).catch(() => { throw new Error(UNREADABLE); });
+    .toBuffer({ resolveWithObject: true }).catch(() => {
+      if (Math.max(meta.width, meta.height) > 16_383 && (format === 'webp' || format === 'avif')) throw new Error(`An image in ${format} cannot be larger than 16383 pixels on a side. Use max_width, max_height or another format.`);
+      throw new Error(UNREADABLE);
+    });
 
   let best = await encode(options.quality ?? 80);
   if (best.info.size > limit) {
@@ -50,18 +53,28 @@ export const convert: Job<{
   }
   return {
     parts: [{ suffix: 'converted', ext: format === 'jpeg' ? '.jpg' : `.${format}`, bytes: best.data, info: { width: best.info.width, height: best.info.height } }],
-    warnings: meta.pages && meta.pages > 1 ? ['Only the first frame of this animated image was kept.'] : [],
+    warnings: meta.pages && meta.pages > 1 ? [`Only the first of the ${meta.pages} pages or frames of this image was kept.`] : [],
   };
 };
 
 export const qr: Job<{ text: string; size: number; svg: boolean }> = async (_files, { text, size, svg }) => {
-  let code: string;
+  const settings = { ecc: 'M', border: 4 } as const;
+  let squares: boolean[][];
   try {
-    code = renderSVG(text, { ecc: 'M', border: 4 });
+    squares = encodeQr(text, settings).data;
   } catch {
     throw new Error('This text is too long for a QR code. Use a shorter text or a link.');
   }
-  if (svg) return { parts: [{ suffix: 'qr', ext: '.svg', bytes: new TextEncoder().encode(code), info: {} }], warnings: [] };
-  const { data, info: out } = await sharp(Buffer.from(code), { density: 300 }).resize(size, size, { kernel: 'nearest' }).png().toBuffer({ resolveWithObject: true });
-  return { parts: [{ suffix: 'qr', ext: '.png', bytes: data, info: { width: out.width, height: out.height } }], warnings: [] };
+  if (svg) return { parts: [{ suffix: 'qr', ext: '.svg', bytes: new TextEncoder().encode(renderSVG(text, settings)), info: {} }], warnings: [] };
+  // Every square gets the same whole number of pixels: uneven squares cannot be read.
+  const side = squares.length;
+  const scale = Math.floor(size / side);
+  if (scale < 2) throw new Error(`This text is long: its QR code would not be readable at this size. Use a size of ${side * 3} or more, or a shorter text.`);
+  const pixels = Buffer.from(squares.flat().map((dark) => (dark ? 0 : 255)));
+  const before = Math.floor((size - side * scale) / 2);
+  const after = size - side * scale - before;
+  const data = await sharp(pixels, { raw: { width: side, height: side, channels: 1 } })
+    .resize(side * scale, side * scale, { kernel: 'nearest' })
+    .extend({ top: before, left: before, bottom: after, right: after, background: '#fff' }).png().toBuffer();
+  return { parts: [{ suffix: 'qr', ext: '.png', bytes: data, info: { width: size, height: size } }], warnings: [] };
 };

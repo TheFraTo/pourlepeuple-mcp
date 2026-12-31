@@ -66,13 +66,13 @@ Demandez ensuite, par exemple : *« Fusionne les trois factures de mars et numé
 - Le serveur ne lit et n'écrit que dans les dossiers que vous lui donnez. Les liens qui mènent ailleurs sont refusés.
 - Il ne modifie et ne supprime jamais un fichier : chaque outil en crée un nouveau.
 - Il n'utilise jamais le réseau. Mais ce qu'un outil lit, comme le texte d'un PDF, est transmis à votre assistant, donc à l'entreprise qui le fait fonctionner.
-- Chaque fichier est traité à part, avec une limite de 2 minutes et de 100 Mo.
+- Chaque fichier est traité à part, avec une limite de 2 minutes, de 100 Mo, et de 1,5 Go de mémoire.
 
 ## Limites
 
-- Les pages scannées sont des images : leur texte ne peut pas être lu.
+- Les pages scannées sont des images : leur texte ne peut pas être lu. Celui de certains fichiers chinois, japonais et coréens non plus.
 - Les PDF protégés par un mot de passe doivent d'abord être déverrouillés.
-- Les numéros de page, les filigranes et les réponses de formulaire n'acceptent que les lettres latines.
+- Les numéros de page, les filigranes et les réponses de formulaire n'acceptent que les lettres des langues d'Europe de l'Ouest : Zoé fonctionne, Łukasz non.
 - Fusionner, extraire et diviser enlèvent les liens entre les pages, les signets et les champs de formulaire. Les réponses et les liens web restent.
 
 ## Contribuer

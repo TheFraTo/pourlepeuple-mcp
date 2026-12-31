@@ -66,13 +66,13 @@ Then ask, for example: *"Merge the three invoices of March and number the pages"
 - The server reads and writes only in the folders you give it. Links that lead outside are refused.
 - It never changes or deletes a file: each tool creates a new one.
 - It never uses the network. But what a tool reads, such as the text of a PDF, is sent to your assistant, and so to the company that runs it.
-- Each file is processed aside, with a limit of 2 minutes and 100 MB.
+- Each file is processed aside, with a limit of 2 minutes, 100 MB, and 1.5 GB of memory.
 
 ## Limits
 
-- Scanned pages are images: their text cannot be read.
+- Scanned pages are images: their text cannot be read. Neither can some Chinese, Japanese and Korean files.
 - PDF files protected by a password must be unlocked first.
-- Page numbers, watermarks and form answers accept Latin letters only.
+- Page numbers, watermarks and form answers accept the letters of Western European languages only: Zoé works, Łukasz does not.
 - Merging, extracting and splitting remove links between pages, bookmarks and form fields. Answers and web links stay.
 
 ## Contribute

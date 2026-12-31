@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, readlink, realpath, stat, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -8,6 +8,13 @@ const MAX_TOTAL = 300 * MB;
 const READABLE = /\.(pdf|jpe?g|png|webp|avif|gif|tiff?|svg)$/i;
 
 export interface InputFile { path: string; bytes: Uint8Array }
+export interface Destination { dir: string; stem: string; ext: string }
+
+/** The same names are refused everywhere, so that a file made on one computer can be used on the others. */
+function checkName(name: string): void {
+  // On Windows, "a.txt:b.pdf" writes a hidden stream inside a.txt, and a file named "nul.pdf" cannot be deleted.
+  if (/[<>:"|?*\u0000-\u001f]|[. ]$/.test(name) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name)) throw new Error(`This output name is not allowed: "${name}". Choose another one.`);
+}
 
 function isInside(folder: string, target: string): boolean {
   const rel = path.relative(folder, target);
@@ -56,6 +63,7 @@ export class Folders {
   /** Follows links, then checks again: a link inside the folder may point elsewhere. */
   private async existing(target: string): Promise<string> {
     const full = this.absolute(target);
+    await this.checkLinks(full, target);
     let real: string;
     try {
       real = await realpath(full);
@@ -64,6 +72,28 @@ export class Folders {
     }
     if (!this.roots.some((r) => isInside(r.real, real))) throw this.outside(target);
     return real;
+  }
+
+  /** Reads where each link leads BEFORE following it: a link may lead to \\server\share. */
+  private async checkLinks(full: string, target: string): Promise<void> {
+    let todo = full;
+    for (let links = 0; links <= 20; links += 1) {
+      const root = this.roots.flatMap((r) => [r.real, r.given]).find((r) => isInside(r, todo));
+      if (root === undefined) throw this.outside(target);
+      const parts = path.relative(root, todo).split(path.sep);
+      let at = root;
+      let next: string | undefined;
+      for (const [i, part] of parts.entries()) {
+        at = path.join(at, part);
+        const link = await readlink(at).catch(() => undefined);
+        if (link === undefined || at === root) continue;
+        next = path.resolve(path.dirname(at), link, ...parts.slice(i + 1));
+        break;
+      }
+      if (next === undefined) return;
+      todo = next;
+    }
+    throw new Error(`Too many links: ${full}`);
   }
 
   async read(targets: string[]): Promise<InputFile[]> {
@@ -98,30 +128,25 @@ export class Folders {
     return [...folders, ...files];
   }
 
-  /**
-   * Writes new files, never over an existing one ("wx" also refuses a link placed there).
-   *
-   * `output` is the name asked by the caller; without it, the files go to `folder`, under a free name.
-   */
-  async write(output: string | undefined, folder: string | undefined, parts: { name: string; bytes: Uint8Array }[]): Promise<string[]> {
+  /** Where the caller asks to write: checked, but nothing is created yet. */
+  async destination(output: string, ext: string): Promise<Destination> {
+    const full = this.absolute(output);
+    let asked = path.extname(full);
+    // "report v1.2" has no extension: ".2" is a part of the name.
+    if (!/^\.[a-z][a-z0-9]*$/i.test(asked)) asked = '';
+    if (asked && asked.toLowerCase().replace('.jpeg', '.jpg') !== ext) throw new Error(`The output name must end with ${ext}, not ${asked}.`);
+    checkName(path.basename(full));
+    return { dir: await this.existing(path.dirname(full)), stem: path.basename(full, asked), ext: asked || ext };
+  }
+
+  /** Writes new files, never over an existing one: where the caller asked, or in `folder` under a free name. */
+  async write(output: Destination | undefined, folder: string | undefined, parts: { name: string; bytes: Uint8Array }[]): Promise<string[]> {
     const written: string[] = [];
     try {
+      const dir = output?.dir ?? await this.existing(folder ?? '.');
       for (const { name, bytes } of parts) {
         const ext = path.extname(name);
-        let dir: string;
-        let stem = path.basename(name, ext);
-        if (output === undefined) {
-          dir = await this.existing(folder ?? '.');
-        } else {
-          const full = this.absolute(output);
-          const asked = path.extname(full).toLowerCase();
-          if (asked && asked !== ext) throw new Error(`The output name must end with ${ext}, not ${asked}.`);
-          stem = path.basename(full, path.extname(full));
-          dir = await this.existing(path.dirname(full));
-        }
-        // On Windows, "a.txt:b.pdf" writes a hidden stream inside a.txt.
-        if (/[<>:"|?*\u0000-\u001f]/.test(stem)) throw new Error(`This output name has characters that are not allowed: ${stem}`);
-        written.push(await this.create(dir, stem, ext, bytes, output === undefined));
+        written.push(await this.create(output ?? { dir, stem: path.basename(name, ext), ext }, bytes, output === undefined));
       }
     } catch (error) {
       await Promise.all(written.map((file) => unlink(file).catch(() => undefined)));
@@ -130,25 +155,47 @@ export class Folders {
     return written;
   }
 
-  private async create(dir: string, stem: string, ext: string, bytes: Uint8Array, mayRename: boolean): Promise<string> {
+  private async create({ dir, stem, ext }: Destination, bytes: Uint8Array, mayRename: boolean): Promise<string> {
     for (let i = 1; i <= 1000; i += 1) {
       const file = path.join(dir, `${stem}${i > 1 ? `-${i}` : ''}${ext}`);
+      let handle;
       try {
-        await writeFile(file, bytes, { flag: 'wx' });
-        return file;
+        // "wx" refuses an existing file, and also a link placed there.
+        handle = await open(file, 'wx');
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw new Error(`Cannot write ${file}: ${(error as Error).message}`);
         if (!mayRename) throw new Error(`This file already exists and is never overwritten: ${file}. Choose another output name.`);
+        continue;
+      }
+      try {
+        await handle.writeFile(bytes);
+        await handle.close();
+        return file;
+      } catch (error) {
+        // A full disk would leave half a file.
+        await handle.close().catch(() => undefined);
+        await unlink(file).catch(() => undefined);
+        throw new Error(`Cannot write ${file}: ${(error as Error).message}`);
       }
     }
     throw new Error(`Too many files named ${stem} in ${dir}. Give an output name.`);
+  }
+
+  private isRoot(full: string): boolean {
+    return this.roots.some((r) => path.relative(r.given, full) === '' || path.relative(r.real, full) === '');
+  }
+
+  checkFolder(asked: string): void {
+    const full = this.absolute(asked);
+    // path.resolve drops a final dot or space on some systems: the name is checked as it was written.
+    if (!this.isRoot(full)) for (const name of [path.basename(asked), path.basename(full)]) if (name !== '.' && name !== '..') checkName(name);
   }
 
   /** Folder for a set of results: the one asked, created if only its last part is missing, or the one of the source. */
   async folderFor(asked: string | undefined, source: string): Promise<string> {
     if (asked === undefined) return path.dirname(source);
     const full = this.absolute(asked);
-    if (!this.roots.some((r) => full === r.given || full === r.real)) {
+    if (!this.isRoot(full)) {
       const parent = await this.existing(path.dirname(full));
       await mkdir(path.join(parent, path.basename(full))).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== 'EEXIST') throw new Error(`Cannot create the folder ${full}: ${error.message}`);

@@ -1,6 +1,7 @@
+import { inflateSync, constants } from 'node:zlib';
 import {
-  degrees, PDFArray, PDFCheckBox, PDFDict, PDFDocument, PDFDropdown, PDFHexString, PDFName, PDFNumber, PDFOptionList, PDFRadioGroup, PDFRef,
-  PDFStream, PDFString, PDFTextField, rgb, StandardFonts, type PDFFont, type PDFPage,
+  decodePDFRawStream, degrees, PDFArray, PDFCheckBox, PDFDict, PDFDocument, PDFDropdown, PDFHexString, PDFName, PDFNumber, PDFOptionList, PDFPageLeaf, PDFPageTree,
+  PDFRadioGroup, PDFRawStream, PDFRef, PDFStream, PDFString, PDFTextField, rgb, StandardFonts, type PDFFont, type PDFObject, type PDFPage,
 } from 'pdf-lib';
 import sharp from 'sharp';
 import { getDocumentProxy } from 'unpdf';
@@ -30,18 +31,41 @@ async function openUnlocked(bytes: Uint8Array): Promise<PDFDocument> {
   return doc;
 }
 
-/** A small file can cite the same group of pages again and again, and claim billions of pages. */
+/**
+ * A small file can cite the same group of pages again and again, and claim billions of pages.
+ * On the way, gives their type back to the pages that lack one: pdf-lib would lose them without a word.
+ */
 function countPages(doc: PDFDocument): void {
+  const { context } = doc;
+  const damaged = () => new Error('This PDF is damaged: its list of pages cannot be read.');
+  const root = doc.catalog.get(n('Pages'));
+  if (!root) throw damaged();
+  const todo: PDFObject[] = [root];
   let nodes = 0;
-  try {
-    doc.catalog.Pages().traverse(() => {
-      nodes += 1;
-      if (nodes > MAX_PAGES * 2) throw new RangeError();
-    });
-  } catch (error) {
-    if (error instanceof RangeError) throw new Error(`This PDF has too many pages (the limit is ${MAX_PAGES}).`);
-    throw new Error('This PDF is damaged: its list of pages cannot be read.');
+  let leaves = 0;
+  while (todo.length) {
+    const item = todo.pop()!;
+    nodes += 1;
+    if (nodes > MAX_PAGES * 2) throw new Error(`This PDF has too many pages (the limit is ${MAX_PAGES}).`);
+    let node = context.lookup(item);
+    if (!(node instanceof PDFDict)) throw damaged();
+    if (!(node instanceof PDFPageTree) && !(node instanceof PDFPageLeaf)) {
+      if (!(item instanceof PDFRef)) throw damaged();
+      const isGroup = node.has(n('Kids'));
+      node.set(n('Type'), n(isGroup ? 'Pages' : 'Page'));
+      node = isGroup ? PDFPageTree.fromMapWithContext(node.asMap(), context) : PDFPageLeaf.fromMapWithContext(node.asMap(), context);
+      context.assign(item, node);
+    }
+    if (node instanceof PDFPageLeaf) {
+      leaves += 1;
+      continue;
+    }
+    const kids = (node as PDFPageTree).lookup(n('Kids'));
+    if (!(kids instanceof PDFArray)) throw damaged();
+    if (kids.size() > MAX_PAGES * 2) throw new Error(`This PDF has too many pages (the limit is ${MAX_PAGES}).`);
+    todo.push(...kids.asArray());
   }
+  if (!leaves) throw damaged();
 }
 
 /** "1-3,5,8-" gives page indexes, in the order written. "5-1" goes backwards. */
@@ -81,30 +105,150 @@ function copyWarnings(doc: PDFDocument): string[] {
   return warnings;
 }
 
+const set = (names: string) => new Set(names.split(' ').map(n));
+const PAGE_KEYS = set('Type Parent Resources Contents MediaBox CropBox BleedBox TrimBox ArtBox Rotate UserUnit Group Annots Tabs');
+const ANNOTATION_KEYS = set('Type Subtype Rect Contents NM M F AP AS Border C CA ca BM T Subj RC DA DS Q CL IC LE BE BS RD L Vertices InkList '
+  + 'QuadPoints Name IT H MK Sy FT Ff V MaxLen Opt TU FS Open State StateModel CreationDate Cap CP CO LL LLE LLO RO Measure A Popup');
+
 /**
- * Cuts what ties a page to the others.
+ * Cuts what ties the chosen pages to the rest of the document. Gives back warnings.
  *
- * pdf-lib copies everything a page refers to. A simple "go to page 2" link would therefore put
- * the whole second page, unseen, inside a file that is supposed to hold only the first.
+ * pdf-lib copies everything a page refers to. A simple "go to page 2" link, a signature or a shared
+ * list of pictures would therefore put the other pages, unseen, inside a file that is supposed to
+ * hold only the first. So only what is known to be safe and useful is kept.
  */
-function isolatePages(doc: PDFDocument): void {
-  for (const page of doc.getPages()) {
-    for (const key of ['B', 'AA', 'StructParents']) page.node.delete(n(key));
-    const annots = page.node.lookup(n('Annots'));
+function isolatePages(doc: PDFDocument, indexes: number[]): string[] {
+  let unsure = false;
+  let undrawn = false;
+  const pruned = new Set<PDFDict>();
+  const prune = (owner: PDFDict, resources: unknown, content: PDFObject | undefined) => {
+    try {
+      pruneResources(doc, owner, resources, content, pruned);
+    } catch {
+      unsure = true;
+    }
+  };
+  const clean = (annot: PDFDict) => {
+    detachField(annot);
+    keepOnly(annot, ANNOTATION_KEYS);
+    if (annot.lookup(n('FT')) === n('Sig')) annot.delete(n('V'));
+    const action = annot.lookup(n('A'));
+    const link = action instanceof PDFDict && action.lookup(n('S')) === n('URI') ? action.get(n('URI')) : undefined;
+    if (link) annot.set(n('A'), doc.context.obj({ S: 'URI', URI: link })); else annot.delete(n('A'));
+    const drawings = annot.lookup(n('AP'));
+    if (annot.has(n('FT')) && annot.has(n('V')) && !(drawings instanceof PDFDict && drawings.has(n('N')))) undrawn = true;
+    for (const stream of streamsIn(drawings)) prune(stream.dict, stream.dict.lookup(n('Resources')), stream);
+  };
+  for (const i of new Set(indexes)) {
+    const { node } = doc.getPage(i);
+    keepOnly(node, PAGE_KEYS);
+    prune(node, node.Resources(), node.get(n('Contents')));
+    const annots = node.lookup(n('Annots'));
     if (!(annots instanceof PDFArray)) continue;
-    for (let i = 0; i < annots.size(); i += 1) {
-      const annot = annots.lookup(i);
+    for (let j = 0; j < annots.size(); j += 1) {
+      const annot = annots.lookup(j);
       if (!(annot instanceof PDFDict)) continue;
-      detachField(annot);
-      for (const key of ['P', 'Dest', 'AA', 'Parent', 'StructParent', 'IRT']) annot.delete(n(key));
       const popup = annot.lookup(n('Popup'));
-      if (popup instanceof PDFDict) for (const key of ['P', 'Parent']) popup.delete(n(key));
-      const action = annot.lookup(n('A'));
-      if (!(action instanceof PDFDict)) continue;
-      if (action.lookup(n('S')) === n('URI')) action.delete(n('Next'));
-      else annot.delete(n('A'));
+      if (popup instanceof PDFDict) {
+        clean(popup);
+        popup.delete(n('Popup'));
+      }
+      clean(annot);
     }
   }
+  return [
+    ...(unsure ? ['The content of some pages cannot be analyzed: the new file may still hold pictures of the other pages, unseen. Check it before sharing.'] : []),
+    ...(undrawn ? ['Some answers of the form have no drawing of their own: they may be invisible in the new file. Check it.'] : []),
+  ];
+}
+
+function keepOnly(dict: PDFDict, keys: Set<PDFName>): void {
+  for (const key of dict.keys()) if (!keys.has(key)) dict.delete(key);
+}
+
+/** The streams of a dictionary, and of the dictionaries it holds: the drawings of an annotation, for example. */
+function streamsIn(value: unknown, depth = 0): PDFStream[] {
+  if (value instanceof PDFStream) return [value];
+  if (!(value instanceof PDFDict) || depth > 2) return [];
+  return value.keys().flatMap((key) => streamsIn(value.lookup(key), depth + 1));
+}
+
+/**
+ * Keeps, in the resources of a page or of a drawing (fonts, pictures...), only what its content names.
+ * Scanners often give every page one same list, with the pictures of all the pages.
+ */
+function pruneResources(doc: PDFDocument, owner: PDFDict, resources: unknown, content: PDFObject | undefined, done: Set<PDFDict>): void {
+  if (!(resources instanceof PDFDict) || done.has(owner)) return;
+  done.add(owner);
+  const used = namesIn(doc, content);
+  const kept = new Map<PDFName, PDFObject>();
+  // A drawing without resources uses those of the page: the names it holds count too, then those they lead to.
+  const read = new Set<PDFDict>();
+  for (let before = -1; before !== used.size;) {
+    before = used.size;
+    for (const group of resources.keys()) {
+      const all = resources.lookup(group);
+      if (!(all instanceof PDFDict)) {
+        kept.set(group, resources.get(group)!);
+        continue;
+      }
+      const chosen = doc.context.obj({});
+      for (const [name, value] of all.entries()) {
+        if (!used.has(name) && !name.decodeText().startsWith('Default')) continue;
+        chosen.set(name, value);
+        for (const drawing of drawingsOf(all.lookup(name))) {
+          const own = drawing.dict.lookup(n('Resources'));
+          if (own instanceof PDFDict) {
+            pruneResources(doc, drawing.dict, own, drawing.content, done);
+          } else if (!read.has(drawing.dict)) {
+            read.add(drawing.dict);
+            namesIn(doc, drawing.content).forEach((x) => used.add(x));
+          }
+          for (const key of ['PieceInfo', 'LastModified', 'StructParent', 'StructParents', 'Ref', 'OPI']) drawing.dict.delete(n(key));
+        }
+      }
+      kept.set(group, chosen);
+    }
+  }
+  const result = doc.context.obj({});
+  kept.forEach((value, key) => result.set(key, value));
+  owner.set(n('Resources'), result);
+}
+
+/** What can draw other resources: a form, a pattern, the mask of a graphics state, the letters of a drawn font. */
+function drawingsOf(value: unknown): { dict: PDFDict; content: PDFObject | undefined }[] {
+  if (value instanceof PDFStream) {
+    const isPicture = value.dict.lookup(n('Subtype')) === n('Image');
+    return [{ dict: value.dict, content: isPicture ? undefined : value }];
+  }
+  if (!(value instanceof PDFDict)) return [];
+  const letters = value.lookup(n('CharProcs'));
+  if (letters instanceof PDFDict) return [{ dict: value, content: letters }];
+  const mask = value.lookup(n('SMask'));
+  const form = mask instanceof PDFDict ? mask.lookup(n('G')) : undefined;
+  return form instanceof PDFStream ? [{ dict: form.dict, content: form }] : [];
+}
+
+/** Every /Name written in a content. Reading too many of them is harmless: a little more is kept. */
+function namesIn(doc: PDFDocument, content: PDFObject | undefined): Set<PDFName> {
+  const names = new Set<PDFName>();
+  const value = doc.context.lookup(content);
+  const streams = value instanceof PDFArray ? value.asArray().map((x) => doc.context.lookup(x)) : value instanceof PDFDict ? value.keys().map((k) => value.lookup(k)) : [value];
+  // The content of a page may be cut into several parts, read one after the other.
+  const text = streams.filter((x) => x instanceof PDFStream).map((x) => Buffer.from(decoded(x)).toString('latin1')).join('\n');
+  for (const [, name] of text.matchAll(/\/([^\s\0()<>[\]{}/%]+)/g)) names.add(n(name!));
+  return names;
+}
+
+function decoded(stream: PDFStream): Uint8Array {
+  if (!(stream instanceof PDFRawStream)) return stream.getContents();
+  const filter = stream.dict.lookup(n('Filter'));
+  const only = filter instanceof PDFArray && filter.size() === 1 ? filter.lookup(0) : filter;
+  // A few kilobytes can unfold into gigabytes: Node stops at the given size, pdf-lib does not.
+  if (only === n('FlateDecode') && !stream.dict.has(n('DecodeParms'))) {
+    return inflateSync(stream.contents, { maxOutputLength: 200_000_000, finishFlush: constants.Z_SYNC_FLUSH });
+  }
+  return decodePDFRawStream(stream).decode();
 }
 
 /** Brings down into a form box what it inherits from its parents: without a type and a name, readers do not show it. */
@@ -132,7 +276,15 @@ async function copy(sources: { doc: PDFDocument; pages: number[] }[]): Promise<{
 
 /** Coordinates as the reader sees the page: (0, 0) is the visible bottom left corner. */
 function view(page: PDFPage): { width: number; height: number; at: (u: number, v: number) => { x: number; y: number }; angle: number } {
-  const { x, y, width: w, height: h } = page.getCropBox();
+  // Corners may be written in any order, and only what is inside both boxes is shown.
+  const [media, crop] = [page.getMediaBox(), page.getCropBox()].map((b) => ({
+    left: Math.min(b.x, b.x + b.width), right: Math.max(b.x, b.x + b.width), bottom: Math.min(b.y, b.y + b.height), top: Math.max(b.y, b.y + b.height),
+  })) as [Record<'left' | 'right' | 'bottom' | 'top', number>, Record<'left' | 'right' | 'bottom' | 'top', number>];
+  const both = {
+    left: Math.max(media.left, crop.left), right: Math.min(media.right, crop.right), bottom: Math.max(media.bottom, crop.bottom), top: Math.min(media.top, crop.top),
+  };
+  const box = both.right > both.left && both.top > both.bottom ? both : media;
+  const [x, y, w, h] = [box.left, box.bottom, box.right - box.left, box.top - box.bottom];
   const angle = ((page.getRotation().angle % 360) + 360) % 360;
   if (angle === 90) return { width: h, height: w, angle, at: (u, v) => ({ x: x + w - v, y: y + u }) };
   if (angle === 180) return { width: w, height: h, angle, at: (u, v) => ({ x: x + w - u, y: y + h - v }) };
@@ -144,7 +296,7 @@ function widthOf(font: PDFFont, text: string, size: number): number {
   try {
     return font.widthOfTextAtSize(text, size);
   } catch {
-    throw new Error('This text has characters that are not available. Only Latin letters, digits and common signs can be written.');
+    throw new Error('This text has characters that are not available. Only the letters of Western European languages (Latin-1), digits and common signs can be written.');
   }
 }
 
@@ -153,12 +305,22 @@ function formFields(doc: PDFDocument) {
   return doc.getForm().getFields().map((field) => {
     const name = field.getName();
     if (field instanceof PDFTextField) return { name, type: 'text', value: safe(() => field.getText()) ?? '' };
-    if (field instanceof PDFCheckBox) return { name, type: 'checkbox', value: field.isChecked() };
+    if (field instanceof PDFCheckBox) {
+      const options = boxOptions(field);
+      if (options.length < 2) return { name, type: 'checkbox', value: field.isChecked() };
+      const value = field.acroField.getValue().decodeText();
+      return { name, type: 'checkbox', value: options.includes(value) ? value : false, options };
+    }
     if (field instanceof PDFRadioGroup) return { name, type: 'radio', value: field.getSelected() ?? '', options: field.getOptions() };
     if (field instanceof PDFDropdown) return { name, type: 'dropdown', value: field.getSelected(), options: field.getOptions() };
     if (field instanceof PDFOptionList) return { name, type: 'list', value: field.getSelected(), options: field.getOptions() };
     return { name, type: 'other' };
   });
+}
+
+/** Several boxes may share one name, as "Yes" and "No" do: each has its own value. */
+function boxOptions(field: PDFCheckBox): string[] {
+  return [...new Set(field.acroField.getWidgets().flatMap((w) => w.getOnValue()?.decodeText() ?? []))];
 }
 
 function safe<T>(read: () => T): T | undefined {
@@ -170,7 +332,7 @@ function safe<T>(read: () => T): T | undefined {
 }
 
 const pdf = async (doc: PDFDocument, suffix: string, warnings = editWarnings(doc)): Promise<JobResult> =>
-  ({ parts: [{ suffix, ext: '.pdf', bytes: await doc.save(), info: { pages: doc.getPageCount() } }], warnings });
+  ({ parts: [{ suffix, ext: '.pdf', bytes: await doc.save({ updateFieldAppearances: false }), info: { pages: doc.getPageCount() } }], warnings });
 
 export const info: Job = async ([file]) => {
   const doc = await open(file!);
@@ -199,6 +361,7 @@ export const extractText: Job<{ pages?: string }> = async ([file], { pages }) =>
   await openUnlocked(file!);
   // pdf.js takes ownership of the bytes it receives.
   const doc = await getDocumentProxy(file!.slice());
+  if (doc.numPages < 1) throw new Error('This PDF is damaged: its number of pages is wrong.');
   const wanted = parsePages(pages, doc.numPages);
   const out: { page: number; text: string; truncated?: true }[] = [];
   let size = 0;
@@ -219,7 +382,7 @@ export const extractText: Job<{ pages?: string }> = async ([file], { pages }) =>
       total_pages: doc.numPages,
       pages: out,
       ...(next ? { next_pages: next } : {}),
-      ...(empty ? { note: `${empty} of these pages have no text. They are blank, or scanned images: this server cannot read text in images.` } : {}),
+      ...(empty ? { note: `${empty} of these pages have no text that can be read. They are blank, or scanned images, or use a font this server cannot decode (some Chinese, Japanese and Korean files).` } : {}),
     },
   };
 };
@@ -240,9 +403,9 @@ export const merge: Job = async (files) => {
   const warnings = new Set<string>();
   for (const [i, file] of files.entries()) {
     const doc = await openUnlocked(file).catch((error: Error) => { throw new Error(`File ${i + 1}: ${error.message}`); });
-    copyWarnings(doc).forEach((w) => warnings.add(w));
-    isolatePages(doc);
-    sources.push({ doc, pages: doc.getPageIndices() });
+    const pages = doc.getPageIndices();
+    [...copyWarnings(doc), ...isolatePages(doc, pages)].forEach((w) => warnings.add(w));
+    sources.push({ doc, pages });
   }
   if (sources.reduce((sum, s) => sum + s.pages.length, 0) > MAX_PAGES) throw new Error(`Too many pages: the limit is ${MAX_PAGES}.`);
   const { bytes, pages } = await copy(sources);
@@ -252,8 +415,7 @@ export const merge: Job = async (files) => {
 export const extractPages: Job<{ pages: string }> = async ([file], options) => {
   const doc = await openUnlocked(file!);
   const selection = parsePages(options.pages, doc.getPageCount());
-  const warnings = copyWarnings(doc);
-  isolatePages(doc);
+  const warnings = [...copyWarnings(doc), ...isolatePages(doc, selection)];
   const { bytes, pages } = await copy([{ doc, pages: selection }]);
   return { parts: [{ suffix: 'pages', ext: '.pdf', bytes, info: { pages } }], warnings };
 };
@@ -262,8 +424,7 @@ export const split: Job<{ pages_per_file: number }> = async ([file], { pages_per
   const doc = await openUnlocked(file!);
   const total = doc.getPageCount();
   if (Math.ceil(total / size) > MAX_PARTS) throw new Error(`This would create more than ${MAX_PARTS} files. Use a larger pages_per_file.`);
-  const warnings = copyWarnings(doc);
-  isolatePages(doc);
+  const warnings = [...copyWarnings(doc), ...isolatePages(doc, doc.getPageIndices())];
   const parts = [];
   const digits = String(total).length;
   const label = (page: number) => String(page).padStart(digits, '0');
@@ -275,12 +436,19 @@ export const split: Job<{ pages_per_file: number }> = async ([file], { pages_per
   return { parts, warnings };
 };
 
+/** The chosen pages, once each: a document may list the same page twice. */
+function chosen(doc: PDFDocument, spec: string | undefined): [number, PDFPage][] {
+  const found = new Map<PDFRef, [number, PDFPage]>();
+  for (const i of parsePages(spec, doc.getPageCount())) {
+    const page = doc.getPage(i);
+    if (!found.has(page.ref)) found.set(page.ref, [i, page]);
+  }
+  return [...found.values()];
+}
+
 export const rotate: Job<{ angle: number; pages?: string }> = async ([file], { angle, pages }) => {
   const doc = await openUnlocked(file!);
-  for (const i of new Set(parsePages(pages, doc.getPageCount()))) {
-    const page = doc.getPage(i);
-    page.setRotation(degrees((view(page).angle + angle) % 360));
-  }
+  for (const [, page] of chosen(doc, pages)) page.setRotation(degrees((view(page).angle + angle) % 360));
   return pdf(doc, 'rotated');
 };
 
@@ -290,8 +458,7 @@ export const pageNumbers: Job<{ format: string; start: number; pages?: string; p
   const last = options.start + doc.getPageCount() - 1;
   const size = 10;
   const margin = 24;
-  for (const i of new Set(parsePages(options.pages, doc.getPageCount()))) {
-    const page = doc.getPage(i);
+  for (const [i, page] of chosen(doc, options.pages)) {
     const { width, at, angle } = view(page);
     const text = options.format.replaceAll('{page}', String(options.start + i)).replaceAll('{total}', String(last));
     const length = widthOf(font, text, size);
@@ -305,8 +472,7 @@ export const watermark: Job<{ text: string; opacity: number; pages?: string }> =
   const doc = await openUnlocked(file!);
   const font = await doc.embedFont(StandardFonts.HelveticaBold);
   const unit = widthOf(font, text, 1);
-  for (const i of new Set(parsePages(pages, doc.getPageCount()))) {
-    const page = doc.getPage(i);
+  for (const [, page] of chosen(doc, pages)) {
     const { width, height, at, angle } = view(page);
     const tilt = Math.atan2(height, width);
     const size = Math.min((0.65 * Math.hypot(width, height)) / unit, height / 4);
@@ -328,7 +494,13 @@ export const fillForm: Job<{ fields: Record<string, string | boolean | string[]>
   for (const [name, value] of Object.entries(fields)) {
     if (!known.includes(name)) throw new Error(`There is no field named "${name}". Fields: ${known.slice(0, 100).join(', ')}`);
     const field = form.getField(name);
-    if (field instanceof PDFCheckBox) {
+    if (field instanceof PDFCheckBox && boxOptions(field).length > 1) {
+      const options = boxOptions(field);
+      if (value !== false && (typeof value !== 'string' || !options.includes(value))) throw new Error(`Choose a value for "${name}" among: ${options.join(', ')}. Or false for none.`);
+      const state = n(value === false ? 'Off' : value);
+      field.acroField.dict.set(n('V'), state);
+      for (const widget of field.acroField.getWidgets()) widget.setAppearanceState(widget.getOnValue() === state ? state : n('Off'));
+    } else if (field instanceof PDFCheckBox) {
       if (typeof value !== 'boolean') throw new Error(`The field "${name}" is a checkbox: use true or false.`);
       if (value) field.check(); else field.uncheck();
     } else if (field instanceof PDFTextField) {
@@ -338,13 +510,19 @@ export const fillForm: Job<{ fields: Record<string, string | boolean | string[]>
       widthOf(form.getDefaultFont(), value.replace(/[\r\n\t]/g, ' '), 1);
       field.setText(value);
     } else if (field instanceof PDFRadioGroup || field instanceof PDFDropdown || field instanceof PDFOptionList) {
-      const chosen = typeof value === 'boolean' ? [] : [value].flat();
+      const wanted = typeof value === 'boolean' ? [] : [value].flat();
       const options = field.getOptions();
-      if (!chosen.length || chosen.some((c) => !options.includes(c))) throw new Error(`Choose a value for "${name}" among: ${options.join(', ')}`);
-      if (field instanceof PDFRadioGroup) field.select(chosen[0]!); else field.select(chosen);
+      const free = field instanceof PDFDropdown && field.isEditable();
+      if (value === true || (!free && wanted.some((c) => !options.includes(c)))) throw new Error(`Choose a value for "${name}" among: ${options.join(', ')}. Or false for none.`);
+      wanted.forEach((c) => widthOf(form.getDefaultFont(), c, 1));
+      if (!wanted.length) field.clear();
+      else if (field instanceof PDFRadioGroup) field.select(wanted[0]!);
+      else field.select(wanted);
     } else {
       throw new Error(`The field "${name}" cannot be filled in here (button or signature).`);
     }
+    // Only the fields filled in here are drawn again: another one may hold letters that cannot be written.
+    if (field.needsAppearancesUpdate()) field.defaultUpdateAppearances(form.getDefaultFont());
   }
   return pdf(doc, 'filled', warnings);
 };
@@ -353,24 +531,32 @@ export const removeMetadata: Job = async ([file]) => {
   const doc = await openUnlocked(file!);
   const { context } = doc;
   const warnings = editWarnings(doc);
-  const isMetadata = (dict: PDFDict) => dict.lookup(n('Type')) === n('Metadata');
-  // Taking the link away is not enough: every object still in the document is written to the file.
-  if (context.trailerInfo.Info instanceof PDFRef) context.delete(context.trailerInfo.Info);
   delete context.trailerInfo.Info;
   delete context.trailerInfo.ID;
-  for (const [ref, object] of context.enumerateIndirectObjects()) {
-    if (object instanceof PDFStream && isMetadata(object.dict)) {
-      context.delete(ref);
-      continue;
-    }
-    const dict = object instanceof PDFStream ? object.dict : object;
-    if (!(dict instanceof PDFDict)) continue;
-    for (const key of ['Metadata', 'PieceInfo', 'LastModified']) {
-      const value = dict.get(n(key));
-      if (value instanceof PDFRef) context.delete(value);
-      dict.delete(n(key));
+  const isMetadata = (value: unknown) => value instanceof PDFStream && value.dict.lookup(n('Type')) === n('Metadata');
+  const seen = new Set<PDFObject>();
+  const todo: PDFObject[] = [context.trailerInfo.Root!];
+  while (todo.length) {
+    const item = todo.pop()!;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    if (item instanceof PDFRef) {
+      const value = context.lookup(item);
+      if (value) todo.push(value);
+    } else if (item instanceof PDFArray) {
+      for (const value of item.asArray()) todo.push(value);
+    } else if (item instanceof PDFStream) {
+      todo.push(item.dict);
+    } else if (item instanceof PDFDict) {
+      for (const key of ['Metadata', 'PieceInfo', 'LastModified', 'CreatorInfo']) item.delete(n(key));
+      for (const [key, value] of item.entries()) {
+        if (isMetadata(context.lookup(value))) item.delete(key); else todo.push(value);
+      }
     }
   }
+  // Taking the links away is not enough: every object still in the document would be written to the
+  // file, including what earlier versions of the file left behind.
+  for (const [ref] of context.enumerateIndirectObjects()) if (!seen.has(ref)) context.delete(ref);
   return pdf(doc, 'clean', warnings);
 };
 
@@ -379,18 +565,26 @@ const PAPER = { a4: [595.28, 841.89], letter: [612, 792] } as const;
 export const fromImages: Job<{ page_size: 'a4' | 'letter' | 'image'; margin_mm: number }> = async (files, options) => {
   const doc = await PDFDocument.create({ updateMetadata: false });
   const margin = (options.margin_mm * 72) / 25.4;
+  const warnings = new Set<string>();
   for (const [i, file] of files.entries()) {
-    const { data, info: size } = await sharp(file, { limitInputPixels: 100_000_000 }).autoOrient().flatten({ background: '#fff' })
-      .toColourspace('srgb').jpeg({ quality: 92, chromaSubsampling: '4:4:4' }).toBuffer({ resolveWithObject: true })
-      .catch(() => { throw new Error(`File ${i + 1} is not an image that can be read.`); });
-    const image = await doc.embedJpg(data);
-    const landscape = size.width > size.height;
-    // Without a paper size, one pixel counts for 1/96 inch, as on a screen.
-    const paper = options.page_size === 'image' ? [size.width * 0.75 + 2 * margin, size.height * 0.75 + 2 * margin] : [...PAPER[options.page_size]].sort((a, b) => (landscape ? b - a : a - b));
-    const page = doc.addPage([paper[0]!, paper[1]!]);
-    const scale = Math.min((paper[0]! - 2 * margin) / size.width, (paper[1]! - 2 * margin) / size.height);
-    const [width, height] = [size.width * scale, size.height * scale];
-    page.drawImage(image, { x: (paper[0]! - width) / 2, y: (paper[1]! - height) / 2, width, height });
+    const input = { limitInputPixels: 100_000_000 };
+    const unreadable = () => { throw new Error(`File ${i + 1} is not an image that can be read.`); };
+    const meta = await sharp(file, input).metadata().catch(unreadable);
+    // The pages of a scanned TIFF are all wanted; the frames of an animation are not.
+    const count = meta.format === 'tiff' ? meta.pages ?? 1 : 1;
+    if ((meta.pages ?? 1) > count) warnings.add('Only the first frame of an animated image was kept.');
+    if (doc.getPageCount() + count > MAX_PAGES) throw new Error(`Too many pages: the limit is ${MAX_PAGES}.`);
+    for (let page = 0; page < count; page += 1) {
+      const { data, info: size } = await sharp(file, { ...input, page }).autoOrient().flatten({ background: '#fff' })
+        .toColourspace('srgb').jpeg({ quality: 92, chromaSubsampling: '4:4:4' }).toBuffer({ resolveWithObject: true }).catch(unreadable);
+      const image = await doc.embedJpg(data);
+      const landscape = size.width > size.height;
+      // Without a paper size, one pixel counts for 1/96 inch, as on a screen.
+      const paper = options.page_size === 'image' ? [size.width * 0.75 + 2 * margin, size.height * 0.75 + 2 * margin] : [...PAPER[options.page_size]].sort((a, b) => (landscape ? b - a : a - b));
+      const scale = Math.min((paper[0]! - 2 * margin) / size.width, (paper[1]! - 2 * margin) / size.height);
+      const [width, height] = [size.width * scale, size.height * scale];
+      doc.addPage([paper[0]!, paper[1]!]).drawImage(image, { x: (paper[0]! - width) / 2, y: (paper[1]! - height) / 2, width, height });
+    }
   }
-  return pdf(doc, 'images', []);
+  return pdf(doc, 'images', [...warnings]);
 };

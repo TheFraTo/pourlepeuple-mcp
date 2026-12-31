@@ -3,7 +3,7 @@ import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import type { Folders } from './folders.js';
-import { run } from './run.js';
+import { oneAtATime, run } from './run.js';
 import type { JobName } from './worker.js';
 
 const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
@@ -33,22 +33,29 @@ export function createServer(folders: Folders): McpServer {
   });
 
   /** Reads the files, runs the job aside, then writes what it produced. */
-  async function create(name: JobName, inputs: string[], options: object, signal: AbortSignal, target: { output?: string | undefined; folder?: string | undefined } = {}) {
-    const files = await folders.read(inputs);
-    const { parts = [], warnings = [] } = await run(name, files.map((f) => f.bytes), options, signal);
-    const source = files[0]?.path;
-    const stem = source ? `${path.basename(source, path.extname(source))}-` : '';
-    const folder = source ? await folders.folderFor(target.folder, source) : undefined;
-    const paths = await folders.write(target.output, folder, parts.map((p) => ({ name: `${stem}${p.suffix}${p.ext}`, bytes: p.bytes })));
-    return answer({
-      files: parts.map((p, i) => ({ path: paths[i]!, size_bytes: p.bytes.byteLength, ...p.info })),
-      ...(warnings.length ? { warnings } : {}),
+  async function create(name: JobName, inputs: string[], options: object, signal: AbortSignal, target: { output?: string | undefined; ext?: string; folder?: string | undefined } = {}) {
+    return oneAtATime(async () => {
+      // A wrong name is refused before the work, not after.
+      const output = target.output === undefined ? undefined : await folders.destination(target.output, target.ext ?? '.pdf');
+      if (target.folder !== undefined) folders.checkFolder(target.folder);
+      const files = await folders.read(inputs);
+      const { parts = [], warnings = [] } = await run(name, files.map((f) => f.bytes), options, signal);
+      const source = files[0]?.path;
+      const stem = source ? `${path.basename(source, path.extname(source))}-` : '';
+      const folder = source ? await folders.folderFor(target.folder, source) : undefined;
+      const paths = await folders.write(output, folder, parts.map((p) => ({ name: `${stem}${p.suffix}${p.ext}`, bytes: p.bytes })));
+      return answer({
+        files: parts.map((p, i) => ({ path: paths[i]!, size_bytes: p.bytes.byteLength, ...p.info })),
+        ...(warnings.length ? { warnings } : {}),
+      });
     });
   }
 
   async function read(name: JobName, input: string, options: object, signal: AbortSignal) {
-    const files = await folders.read([input]);
-    return answer((await run(name, files.map((f) => f.bytes), options, signal)).data ?? {});
+    return oneAtATime(async () => {
+      const files = await folders.read([input]);
+      return answer((await run(name, files.map((f) => f.bytes), options, signal)).data ?? {});
+    });
   }
 
   server.registerTool('list_files', {
@@ -134,7 +141,7 @@ export function createServer(folders: Folders): McpServer {
 
   server.registerTool('pdf_watermark', {
     title: 'Add a watermark',
-    description: 'Write a large, see-through text across the pages of a PDF, for example "DRAFT". Latin letters only. It can be removed by others: it is not a protection.',
+    description: 'Write a large, see-through text across the pages of a PDF, for example "DRAFT". Letters of Western European languages only. It can be removed by others: it is not a protection.',
     inputSchema: z.strictObject({
       file, text: z.string().trim().min(1).max(100), opacity: z.number().min(0.05).max(1).default(0.25), pages, output: output('.pdf'),
     }),
@@ -148,7 +155,7 @@ export function createServer(folders: Folders): McpServer {
     inputSchema: z.strictObject({
       file,
       fields: z.record(z.string(), z.union([z.string().max(10_000), z.boolean(), z.array(z.string())]))
-        .describe('Field name to value: text, true or false for a checkbox, one of the options for a list. Example: {"name": "Ada", "agree": true}'),
+        .describe('Field name to value: text, true or false for a checkbox, one of the options for a list or for boxes that have options, false to clear a choice. Example: {"name": "Ada", "agree": true}'),
       output: output('.pdf'),
     }),
     outputSchema: Created,
@@ -165,7 +172,7 @@ export function createServer(folders: Folders): McpServer {
 
   server.registerTool('images_to_pdf', {
     title: 'Images to PDF',
-    description: 'Put images in a PDF, one per page, in the given order. Accepts JPEG, PNG, WebP, AVIF, GIF, TIFF and SVG.',
+    description: 'Put images in a PDF, one per page, in the given order. Accepts JPEG, PNG, WebP, AVIF, GIF, TIFF (all its pages) and SVG.',
     inputSchema: z.strictObject({
       files: z.array(file).min(1).max(100).describe('Images, in order'),
       page_size: z.enum(['a4', 'letter', 'image']).default('a4').describe('"image" makes each page the size of its image'),
@@ -198,7 +205,7 @@ export function createServer(folders: Folders): McpServer {
     }),
     outputSchema: Created,
     annotations: creating,
-  }, ({ file: f, output: o, ...options }, ctx) => create('image_convert', [f], options, ctx.mcpReq.signal, { output: o }));
+  }, ({ file: f, output: o, ...options }, ctx) => create('image_convert', [f], options, ctx.mcpReq.signal, { output: o, ext: options.format === 'jpeg' ? '.jpg' : `.${options.format}` }));
 
   server.registerTool('qr_create', {
     title: 'Create a QR code',
@@ -210,7 +217,10 @@ export function createServer(folders: Folders): McpServer {
     }),
     outputSchema: Created,
     annotations: creating,
-  }, ({ text, size, output: o }, ctx) => create('qr_create', [], { text, size, svg: /\.svg$/i.test(o ?? '') }, ctx.mcpReq.signal, { output: o }));
+  }, ({ text, size, output: o }, ctx) => {
+    const svg = /\.svg$/i.test(o ?? '');
+    return create('qr_create', [], { text, size, svg }, ctx.mcpReq.signal, { output: o, ext: svg ? '.svg' : '.png' });
+  });
 
   return server;
 }

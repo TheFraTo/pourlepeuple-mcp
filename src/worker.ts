@@ -1,4 +1,5 @@
-import { parentPort, workerData } from 'node:worker_threads';
+import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import * as image from './image.js';
 import type { Job } from './jobs.js';
 import * as pdf from './pdf.js';
@@ -10,9 +11,17 @@ const jobs = {
 };
 export type JobName = keyof typeof jobs;
 
-const { name, files, options } = workerData as { name: JobName; files: Uint8Array[]; options: object };
-try {
-  parentPort!.postMessage({ result: await (jobs[name] as Job)(files, options) });
-} catch (error) {
-  parentPort!.postMessage({ error: (error as Error).message || 'The operation failed.' });
-}
+const answer = (message: object) => process.send!(message, () => process.exit());
+
+// The server was closed: nobody waits for the result any more.
+process.once('disconnect', () => process.exit());
+process.once('message', async (message) => {
+  const { name, files, options } = message as { name: JobName; files: Uint8Array[]; options: object };
+  try {
+    // It also keeps this process alive until the answer is sent.
+    await once(new Worker(new URL('./watchdog.js', import.meta.url), { workerData: process.argv.slice(2).map(Number) }), 'online');
+    answer({ result: await (jobs[name] as Job)(files, options) });
+  } catch (error) {
+    answer({ error: (error as Error).message || 'The operation failed.' });
+  }
+});
