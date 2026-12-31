@@ -1,0 +1,57 @@
+{
+  "name": "pourlepeuple-mcp",
+  "version": "0.1.0",
+  "description": "Local MCP server for PDF, image and QR code files. Your files never leave your computer.",
+  "license": "MIT",
+  "author": "TheFraTo (https://github.com/TheFraTo)",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "pourlepeuple-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "README.fr.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TheFraTo/pourlepeuple-mcp.git"
+  },
+  "bugs": "https://github.com/TheFraTo/pourlepeuple-mcp/issues",
+  "homepage": "https://github.com/TheFraTo/pourlepeuple-mcp#readme",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "pdf",
+    "image",
+    "qr-code",
+    "local",
+    "privacy",
+    "ai-agents"
+  ],
+  "scripts": {
+    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc",
+    "test": "npm run build && vitest run",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
+    "pdf-lib": "^1.17.1",
+    "sharp": "^0.35.6",
+    "unpdf": "^3.1.1",
+    "uqr": "^0.1.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@types/node": "^24.19.5",
+    "jsqr": "^1.4.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
